@@ -1430,3 +1430,59 @@ sudo systemctl start cloud-lab-http.service
 그런데도, `sudo journalctl 0-u cloud-lab-http.service`로 로그 조회가 가능함
 그 이유는 **서비스별 Unit 파일에서 로그 저장 정책을 지정하지 않아도, systemd와 연동되는 로깅 시스템이 별도로 작동하기 때문**임
 
+## 로그 분석과 장애 진단
+
+### 서비스 로그로 장애 원인 진단
+
+```bash
+# HTTP 서버 실행
+sudo systemctl start cloub-lab-http.service
+
+# 최근 로그 20줄 출력
+sudo journalctl -u cloub-lab-http.service -n 20 --no-pager
+
+# 실시간 로그 관찰
+sudo journalctl -u cloub-lab-http.service -f
+```
+
+`-u`는 시스템 전체 로그가 아니라 특정 systemd의 서비스(Unit)의 로그만 보는 옵션
+ex) `journalctl -u nginx.service`는 nginx의 서비스 로그만 출력
+
+`-f`는 실시간으로 로그를 계속 추적(follow)하여
+새 로그가 발생할 때마다 화면에 지속하여 추가로 출력됨
+
+```bash
+# 새 터미널로 HTTP 요청 발생
+curl http://127.0.0.1:8765/
+```
+
+실시간 로그 관찰 종료는 `Ctrl+C`
+`journalctl` 조회 프로세스만 종료하며 HTTP 서비스를 중지하지는 않음
+
+### 서비스 정애
+
+```bash
+# HTTP 서비스 실행
+systemctl status cloud-lab-http.service --no-pager
+```
+
+```bash
+cd ~/cloud-lab/week02/lesson03
+
+# 같은 포트를 사용하는 또 다른 HTTP 서버 실행
+python3 -m http.server 8765 --bind 127.0.0.1
+```
+
+```text
+OSError: [Errno 98] Address already in use
+```
+
+기존 서비스가 이미 `127.0.0.1:8765`를 사용 중이므로 오류 발생
+해당 오류는 **네트워크 주소·포트 충돌** 문제
+
+```bash
+# 다른 포트를 사용하는 두 번째 서버 실행
+python3 -m http.server 8766 --bind 127.0.0.1
+```
+
+`curl http://127.0.0.1:8766`으로 응답 확인 가능
