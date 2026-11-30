@@ -1305,7 +1305,9 @@ sudo systemctl enable example.service
  - `systemctl start`: 지금 서비스를 즉시 시작
  - `systemctl enable`: 부팅 시 자동 시작되도록 구성
  - `systemctl enable --now`: 자동 시작 구성 + 지금 실행
+ - `systemctl stop`: 지금 서비스를 즉시 종료
  - `systemctl disable`: 자동 시작 구성 해제 (실행 중인 서비스는 유지)
+ - `systemctl disable --now`: 자동 시작 구성 해제 + 지금 종료
 
 ## 실습 - HTTP 서버 서비스 등록
 
@@ -1430,6 +1432,118 @@ sudo systemctl start cloud-lab-http.service
 그런데도, `sudo journalctl 0-u cloud-lab-http.service`로 로그 조회가 가능함
 그 이유는 **서비스별 Unit 파일에서 로그 저장 정책을 지정하지 않아도, systemd와 연동되는 로깅 시스템이 별도로 작동하기 때문**임
 
+## journald
+
+### journald 로그 저장 방식
+
+systemd 환경에서는 일반적으로 `systemd-journald`라는 로그 수집 서비스가 동작함
+우리의 HTTP 서버가 출력하는 내용과 systemd가 기록하는 서비스 상태 변화 등을 수집, `journalctl`은 이 저널 기록을 조회하는 도구
+
+```text
+cloud-lab-http.service
+        │ 표준 출력·오류
+        ▼
+systemd-journald
+        ├── 휘발성 저장: /run/log/journal
+        └── 영속 저장:   /var/log/journal
+```
+
+문서에서는 `journald.conf`의 `Storage=` 설정으로 저장 방식을 제어함
+
+| 설정 | 의미 |
+| --- | --- |
+| `Storage=volatile` | `/run/log/journal`에 휘발성 저장 |
+| `Storage=persistent` | `/var/log/journal`에 영속 저장 우선 |
+| `Storage=auto` | `/var/log/journal`의 존재 여부 등에 따라 선택 |
+| `Storage=none` | journald가 수집한 로그를 저장하지 않음 |
+
+ - `none`을 설정해도 다른 로그 전달 경로까지 모두 차단되는 것은 아님
+ - `persistent`는 저장 공간 제한과 보관 정책에 따라 오래되면 제거될 수 있음
+
+#### 왜 설정하지 않았는데 로그가 남아있는가?
+
+1. `.service` 파일의 `StandardOutput=`과 `StandardError=`를 따로 지정하지 않으면 일반적인 systemd 시스템 서비스에서 출력이 기본적으로 journal로 전달됨
+2. journald는 자신의 설정 및 배포한 기본값에 따라 로그를 저장함
+
+ - 특히 systemd 버전과 배포판 설정에 따라 기본값이 다를 수 있음
+ - 오래된 systemd 문서에는 기본 `Storage=auto`로 `/var/log/journal`이 존재하면 영속 저장을 선택함
+ - 최신 systemd 문서에는 빌드 시 결정되는 영속 저장 기본값도 명시되어 있음
+
+## 실습 - 현재 로그 저장 상태 확인
+
+```bash
+# Storage= 값 확인하여 로그 저장 방식 확인
+systemd-analyze cat-config systemd/journald.conf
+
+# 로그 저장 위치 확인
+ls -ld /var/log/journal /run/log/journal
+
+sudo journalctl --disk-usage   # 저널 파일 전체 디스크 사용량
+sudo journalctl --list-boots   # 조회 가능한 부팅 기록
+```
+
+현재 `journald.conf` 설정 파일 내 `Storage=` 값이 persistent, 즉 영속 저장소 보관을 명시 중
+
+### 로그 휘발성으로 변경
+
+핵심은 `journald.conf`에서 `Storage=volatile`로 설정 변경하는 것
+
+```bash
+# 설정 파일 접근
+sudo nano /etc/systemd/journald.conf
+```
+
+```INI
+[journal]
+Storage=volatile
+```
+
+이후 설정 적용은 일반적으로 journald 재시작을 통해 수행하므로
+
+```bash
+# journald 서비스 재시작
+sudo systemctl restart systemd-journald
+```
+
+ - 새 로그는 휘발성 저장소를 우선 사용함
+ - 기존 `/var/log/journal`의 영속 로그가 자동으로 삭제되는 것은 아님
+ - journald가 실행 중인 상태에서 재시작하면 로그 수집에 일시적인 영향을 줌
+ - 모든 서비스의 로그 보관 방식에 영향을 주므로 신중하게 변경해야 함
+
+## 영구 저장하면서 오래된 로그 삭제
+
+### 1. 일회성 로그 정리
+
+```bash
+sudo journalctl --disk-usage
+
+sudo journalctl --vacuum-time=7days            # 시간 기준으로 로그 정리
+sudo journalctl --vacuum-size=100M             # 크기 기준으로 로그 정리
+sudo journalctl --rotate --vacuum-time=7days   # 활성 저널 아카이브 후 정리
+```
+
+`--rotate`는 현재 활성 저널을 아카이브한 후 정리하므로, 정리 대상이 확대됨
+
+### 2. 자동 보관 정책 설정
+
+`/etc/systemd/journald.conf.d/` 아래에 별도 설정 파일을 만들어 구성하는 방식
+
+```INI
+[journal]
+Storage=persistent
+SystemMaxUse=200M
+MaxRetentionSec=7day
+```
+
+| 설정 | 설명 |
+| --- | --- |
+| `Storage=persistent` | 로그를 영속 저장소에 보관 |
+| `SystemMaxUse=200M` | 영속 저널의 저장 공간 사용량 제한 |
+| `MaxRetentionSec=7day` | 보관 기간을 제한 |
+
+이 설정은 모든 로그를 정확히 7일이 되는 순간 한 줄씩 삭제한다는 의미가 아님
+journald는 저널 파일 단위로 관리하고 정리하기 때문
+
 ## 로그 분석과 장애 진단
 
 ### 서비스 로그로 장애 원인 진단
@@ -1486,3 +1600,244 @@ python3 -m http.server 8766 --bind 127.0.0.1
 ```
 
 `curl http://127.0.0.1:8766`으로 응답 확인 가능
+
+## Bash 스크립트 및 서버 운영 자동화
+
+### Bash 스크립트
+
+터미널에 명령어를 하나씩 입력하면 같은 작업을 반복할 때 번거로움
+명령어를 스크립트 파일에 모아두면 한 번에 실행할 수 있음
+
+```text
+명령어 입력
+    ↓ 스크립트로 저장
+Bash 스크립트 실행
+```
+
+이를 통해 **운영 작업의 일관성과 재현성을 확보**할 수 있음
+
+## 실습 - Bash 스크립트 생성
+
+### Step 1. 환경 구성
+
+```bash
+mkdir -p ~/cloud-lab/week02/lesson05
+cd ~/cloud-lab/week02/lesson05
+
+nano hello.sh
+```
+
+```bash
+#!/bin/bash
+
+echo "Cloud Infrastructure Lab"
+echo "Current user:"
+whoami
+
+echo "Working Directory:"
+pwd
+```
+
+#### Shebang
+
+스크립트 첫 줄의 `#!/bin/bash`를 Shebang이라 함
+스크립트를 직접 실행할 때 어떤 인터프리터를 사용할지 지정하는 역할
+
+| 실행 방법 | 동작 방식 | 파일의 x 권한 |
+| --- | --- | --- |
+| `bash hello.sh` | Bash가 파일을 읽어 해석 | 불필요 |
+| `./hello.sh` | 실해으 파일로 호출 | 필요 |
+
+### Step 2. 스크립트 실행
+
+```bash
+# 스크립트 실행
+bash hello.sh
+
+# 실행 권한 부여 후 직접 실행
+chmod 750 hello.sh
+./hello.sh
+```
+
+## 변수와 명령어 치환
+
+```bash
+SERVICE_NAME="cloud-lab-http.service"
+PORT=8765
+
+echo "$SERVICE_NAME"
+echo "$PORT"
+```
+
+Bash의 일반 변수는 기본적으로 문자열처럼 취급
+변수 선언 시 `=` 양쪽에 공백을 넣지 않음
+
+### 명령어 실행 결과 저장
+
+```bash
+CURRENT_USER=$(whoami)
+CURRENT_TIME=$(date '+%Y-%m-%d %H:%M:%S')
+
+echo "$CURRENT_USER"    # 결과 : user
+echo "$CURRENT_TIME"    # 결과 : 2026-12-01 00:54:43
+```
+
+명령어 치환(Command Substitution) : `$(명령어)`
+
+#### 실제 서버 운영 시 활용 방법
+
+```bash
+SERVICE_STATE=$(systemctl is-active cloud-lab-http.service)
+
+echo "$SERVICE_STATE"
+```
+
+서비스가 정상 실행 중이라면 `active` 문자열 저장
+
+## 종료 코드(Exit Status)
+
+| 종료 코드 | 일반적인 의미 |
+| --- | --- |
+| `0` | 성공 |
+| `1`~`255` | 실패 또는 프로그램별 특정 상태 |
+| `126` | 명령어를 찾았으나 실행 불가능 |
+| `127` | 명령어를 찾을 수 없음 |
+| `130` | 일반적으로 SIGINT에 의한 종료 |
+| `143` | 일반적으로 SIGTERM에 의한 종료 |
+
+## 실습 - 성공과 실패 비교
+
+```bash
+ls .
+echo $?   # 결과 : 0
+
+ls /nonexistent-directiory
+echo $?   # 결과 : 2
+
+nonexistent-command
+echo $?   # 결과 : 127
+```
+
+## 조건문(if)
+
+```bash
+if [ "PORT" -eq 8765 ]; then
+  echo "Match"
+else
+  echo "Different"
+fi
+```
+
+```bash
+if [ -f "./hello.sh" ]; then
+  echo "File exists"
+else
+  echo "File not found"
+fi
+```
+
+### 자주 사용하는 조건 연산자
+
+| 연산자 | 의미 |
+| --- | --- |
+| `-eq` | 숫자가 같음 |
+| `-ne` | 숫자가 다름 |
+| `-gt` | 숫자가 큼 |
+| `-lt` | 숫자가 작음 |
+| `=` | 숫자가 같음 |
+| `!=` | 숫자가 다름 |
+| `-f` | 일반 파일이 존재함 |
+| `-d` | 디렉터리가 존재함 |
+| `-z` | 문자열 길이가 0 |
+
+### 명령어 자체를 조건으로 사용
+
+```bash
+if systemctl is-active --quiet cloud-lab-http.service; then
+  echo "Service is running"
+else
+  echo "Service is not running"
+fi
+```
+
+`systemctl is-active --quiet`는 일반적인 상태 문자열 출력 생략, 종료 코드로 활성 여부 전달
+즉, 서비스 상태를 문자열 직접 비교 없이 명령어의 성공 여부를 이용
+
+## 실습 - 서버 상태 점검 스크립트
+
+```bash
+cd ~/cloud-lab/week02/lesson05
+nano healthcheck.ch
+```
+
+```bash
+URL="http://127.0.0.1:8765/"
+
+echo "Checking service: $SERVICE"
+
+if systemctl is-active --quiet "$SERVICE"; then
+  echo "[OK] Service is active"
+else
+  echo "[ERROR] Service is not active"
+  exit 1
+fi
+
+if curl -fsS --max-time 5 "$URL" > /dev/null; then
+  echo "[OK] HTTP server is responding"
+else
+  echo "[ERROR] HTTP request failed"
+  exit 1
+fi
+
+echo "[SUCCESS] All checks passed"
+exit 0
+```
+
+### 명령어 및 옵션
+
+| 구성 | 역할 |
+| --- | --- |
+| `curl -f` | HTTP 400 이상의 오류 응답을 실패로 처리 |
+| `curl -s` | 진행 상태 등 일반적인 출력 생략 |
+| `curl -S` | 오류 메세지는 출력 |
+| `--max-time 5` | 전체 요청 최대 시간을 5초로 제한 |
+| `> /dev/null` | 표준 출력 결과를 버림 |
+
+### 정상 상태
+
+```bash
+chmod 750 healthcheck.sh
+
+sudo systemctl start cloud-lab-http.service
+
+./healthcheck.sh
+echo $?
+```
+
+결과 : 
+
+```text
+Checking service: cloud-lab-http.service
+[OK] Service is active
+[OK] HTTP server is responding
+[SUCCESS] All checks passed
+0
+```
+
+### 장애 상태
+
+```bash
+sudo systemctl stop cloud-lab-http.service
+
+./healthcheck.sh
+echo $?
+```
+
+결과 : 
+
+```text
+Checking service: cloud-lab-http.service
+[ERROR] Service is not active
+1
+```
+
