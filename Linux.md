@@ -1841,3 +1841,146 @@ Checking service: cloud-lab-http.service
 1
 ```
 
+## 번복문(Loop)
+
+### for 반복문
+
+```bash
+for i in 1 2 3 4 5; do
+  echo "Check number: $i"
+  sleep 1
+done
+```
+
+### while 반복문
+
+```bash
+COUNT=1
+
+while [ "$COUNT" -le 5 ]; do
+  echo "Check number: $COUNT"
+  COUNT=$((COUNT + 1))
+  sleep 1
+done
+```
+
+`$(())`는 Bash의 산술 확장으로 정수 연상 수행할 때 사용
+특히 운영 자동화에서는 최대 시도 횟수와 타임아웃을 설정함
+
+## 함수(Function)
+
+```bash
+log_message() {
+  echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1"
+}
+
+log_message "Service check started"
+log_message "Service check completed"
+```
+
+| 매개변수 | 역할 |
+| --- | --- |
+| `$0` | 스크립트 실행 이름 |
+| `$1` | 첫 번째 전달 인수 |
+| `$2` | 두 번째 전달 인수 |
+| `$#` | 전달된 인수의 개수 |
+| `"$@"` | 전달된 모든 인수 |
+
+## 실습 - HTTP 서버 자동 복구 스크립트
+
+```bash
+nano recover,sh
+```
+
+```bash
+#!/bin/bash
+
+SERVICE="cloud-lab-http.service"
+URL="http://127.0.0.1:8765/"
+MEX_RETRIES=3
+
+log_message() {
+  printf '[%s] %s\n' /
+    "$(date '+%Y-%m-%d %H:%M:%S')" "$1"
+}
+
+check_health() {
+  systemctl is-active --quiet "$SERVICE" &&
+    curl -fsS --max-time 5 "$URL" > /dev/null
+}
+
+log_message "Health check started"
+
+if check_health; then
+  log_message "Server is healthy"
+  exit 0
+fi
+
+log_message "Server failure detected"
+log_message "Attempting service restart"
+
+if ! sudo systemctl restart "$SERVICE"; then
+  log_message "Restart command failed"
+  exit 1
+fi
+
+# 코드의 핵심 문법
+for ((i=1; i<=MAX_RETRIES; i++)); do
+  log_message "Recovery check: $i/$MAX_RETRIES"
+
+  if check_health; then
+    log_message "Recovery successful"
+    exit 0
+  fi
+
+  sleep 2
+done
+```
+
+ - `&&`는 앞의 명령어가 성공했을 때만 다음 명령어 실행
+ - `!`는 명령어의 성공·실패 판단을 반전함
+
+## 실습 - 정상 서버에 스크립트 실행
+
+```bash
+chmod 750 recover.sh
+
+sudo systemctl start cloud-lab-http.service
+
+./recover.sh
+echo $?
+```
+
+## 실습 - 서비스 장애 재현 후 자동 복구
+
+```bash
+sudo systemctl stop cloud-lab-http.service
+
+./recover.sh
+echo $?
+
+systemctl status cloud-lab-http.service --no-pager
+```
+
+```text
+[2026-12-01 21:23:02] Health check started
+[2026-12-01 21:23:02] Server failure detected
+[2026-12-01 21:23:02] Attempting service restart
+[2026-12-01 21:23:02] Recovery check: 1/3
+curl: (7) Failed to connect to 127.0.0.1 port 8765 after 0 ms: Could not connect to server
+[2026-12-01 21:23:04] Recovery check: 2/3
+[2026-12-01 21:23:04] Recovery successful
+0
+```
+
+## 실습 - 복구 불가능항 상태 진단
+
+`recover.sh`의 URL을 일시적으로 존재하지 않는 경로로 변경
+
+```bash
+URL="http://127.0.0.1:8765/nonexistent-test-page"
+```
+
+```text
+
+```
